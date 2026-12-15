@@ -13,6 +13,9 @@ using Godot;
 
 namespace Mods.HotReloadTest
 {
+    using Cthangover.Core.Mods.Compilation;
+    using Contracts = Cthangover.Core.Mods.HotReload.Contracts;
+    using Cthangover.Core.Mods.HotReload.Impls.Reload;
     /// <summary>
     /// Hot reload in the running front-end, driven through the real file
     /// watcher. Two probe mods are written into <c>user://mods</c>: a library
@@ -26,6 +29,8 @@ namespace Mods.HotReloadTest
     /// <item>Fixing it (v3) reloads again.</item>
     /// <item>Editing a character of a data-only probe (no code) is picked up by
     /// the kept characters engine mod: its factory serves the new template.</item>
+    /// <item>Body-only changes through the button, mod.reload and the keyboard preserve a live node.</item>
+    /// <item>A bad edit preserves the last patch. Mixed changes and new fields replace the patched context.</item>
     /// <item>Dropping the probes from the selection unloads them and their node.</item>
     /// </list>
     /// Reload outcomes are read from <see cref="ModSetReloadedEvent"/>s, since
@@ -56,6 +61,9 @@ namespace Mods.HotReloadTest
         private string modsRoot;
         private int confirmedStep = -1;
         private ulong offerSeenAt;
+        private ulong originalNode;
+        private ulong originalScene;
+        private System.Threading.Tasks.Task<System.Text.Json.Nodes.JsonObject> developmentReply;
 
         public override void _Ready()
         {
@@ -102,7 +110,7 @@ namespace Mods.HotReloadTest
 
         private void ConfirmFileOffer()
         {
-            if (step < 1 || step > 5 || confirmedStep == step || Busy) return;
+            if (step < 1 || step > 12 || confirmedStep == step || Busy) return;
             var layer = ModHotReloadService.Instance?.GetNodeOrNull<CanvasLayer>("ModReloadPrompt");
             if (layer?.Visible != true) return;
             var button = layer.GetNode<Button>("Reload");
@@ -111,7 +119,24 @@ namespace Mods.HotReloadTest
             if (offerSeenAt == 0) offerSeenAt = now;
             if (now - offerSeenAt < 2000) return;
             Check("file change waits for explicit confirmation at step " + step, reloads.Count == 0);
-            button.EmitSignal(BaseButton.SignalName.Pressed);
+            if (step == 10)
+            {
+                using var key = new InputEventKey { Keycode = Key.R, CtrlPressed = true, ShiftPressed = true, Pressed = true };
+                ModHotReloadService.Instance._UnhandledKeyInput(key);
+            }
+            else if (step == 7)
+            {
+                var registry = new Contracts.ModDevelopmentCommandRegistry();
+                registry.AddBatch("", new object(), new ModDevelopmentCommand[] { new ModReloadCommand() });
+                var request = new System.Text.Json.Nodes.JsonObject
+                {
+                    ["command"] = "mod.reload", ["mod"] = AppId, ["operation_id"] = Guid.NewGuid().ToString("D"),
+                };
+                developmentReply = registry.ExecuteAsync(GetTree(), request, new Contracts.ModDevelopmentGateState(false, null),
+                    System.Threading.CancellationToken.None);
+            }
+            else
+                button.EmitSignal(BaseButton.SignalName.Pressed);
             confirmedStep = step;
             offerSeenAt = 0;
         }
@@ -201,11 +226,83 @@ namespace Mods.HotReloadTest
                         return;
                     Check("editing a data-only mod reaches the kept character factory", ProbeCharacterName() == "probe_v2");
                     reloads.Clear();
+                    originalNode = ProbeNode.GetInstanceId();
+                    originalScene = GetTree().CurrentScene.GetInstanceId();
+                    WriteApp("seed + 2");
+                    break;
+
+                case 6:
+                    if (confirmedStep != step || Busy) return;
+                    CheckPatched(42, "watcher");
+                    WriteApp("seed + 3");
+                    break;
+
+                case 7:
+                    if (developmentReply == null || !developmentReply.IsCompleted || Busy) return;
+                    var reply = developmentReply.GetAwaiter().GetResult();
+                    Check("mod.reload reports the automatic in-place update", reply["ok"].GetValue<bool>()
+                        && reply["result"]["patched_methods"].GetValue<int>() == 1
+                        && reply["result"]["unloaded"].AsArray().Count == 0);
+                    CheckPatched(43, "mod.reload");
+                    WriteApp("seed + missing");
+                    break;
+
+                case 8:
+                    if (confirmedStep != step || Busy) return;
+                    Check("compile failure preserves the patched node", reloads.Any(r => !r.Applied)
+                        && ProbeNode.GetInstanceId() == originalNode && ProbeNode.GetMeta("computed").AsInt32() == 43);
+                    reloads.Clear();
+                    WriteApp("seed + 1");
+                    WriteData("probe_v3");
+                    break;
+
+                case 9:
+                    if (confirmedStep != step || Busy) return;
+                    Check("mixed data and source undo replaces patched context despite the original cache key",
+                        AnyApplied(r => r.Unloaded.Contains(AppId) && r.Loaded.Contains(AppId))
+                        && ProbeNode.GetInstanceId() != originalNode && ProbeNode.GetMeta("computed").AsInt32() == 41
+                        && ProbeCharacterName() == "probe_v3");
+                    CheckNoLeaks("method update then reload");
+                    reloads.Clear();
+                    originalNode = ProbeNode.GetInstanceId();
+                    originalScene = GetTree().CurrentScene.GetInstanceId();
+                    File.WriteAllText(AppPath, ProbeAppSource.Replace("seed + 1", "seed + 3").Replace("return input;", "return input + 4;"));
+                    break;
+
+                case 10:
+                    if (confirmedStep != step || Busy) return;
+                    CheckPatched(47, "Ctrl+Shift+R", 2);
+                    File.WriteAllText(AppPath, ProbeAppSource.Replace("private int seed;", "private int seed; private int offset = 5;")
+                        .Replace("seed + 1", "seed + offset"));
+                    break;
+
+                case 11:
+                    if (confirmedStep != step || Busy) return;
+                    Check("a new field and body edit require an ordinary reload without a data change",
+                        AnyApplied(r => r.Unloaded.Contains(AppId) && r.Loaded.Contains(AppId))
+                        && ModManager.Instance.LastReload.PatchedMethods == 0
+                        && ProbeNode.GetInstanceId() != originalNode && ProbeNode.GetMeta("computed").AsInt32() == 45);
+                    CheckNoLeaks("structural change after a multi-method patch");
+                    reloads.Clear();
+                    originalNode = ProbeNode.GetInstanceId();
+                    Check("invalidate only the disposable probe assembly", ModAssemblyCache.InvalidateCache(AppId));
+                    File.WriteAllText(AppPath, ProbeAppSource.Replace("private int seed;", "private int seed; private int offset = 5;")
+                        .Replace("seed + 1", "seed + offset + 1"));
+                    break;
+
+                case 12:
+                    if (confirmedStep != step || Busy) return;
+                    Check("a body edit after cache invalidation requires a fresh assembly",
+                        AnyApplied(r => r.Unloaded.Contains(AppId) && r.Loaded.Contains(AppId))
+                        && ModManager.Instance.LastReload.PatchedMethods == 0
+                        && ProbeNode.GetInstanceId() != originalNode && ProbeNode.GetMeta("computed").AsInt32() == 46);
+                    CheckNoLeaks("invalidated compilation inputs");
+                    reloads.Clear();
                     GameLaunchArgs.SetCurrent(startSelection);
                     StartManualReload();
                     break;
 
-                case 6:
+                case 13:
                     if (Busy || ProbeValue() != null || !AnyApplied(UnloadedBoth))
                         return;
                     Check("dropping the probes unloads them and their node", true);
@@ -216,6 +313,23 @@ namespace Mods.HotReloadTest
             }
 
             step++;
+        }
+
+        private Node ProbeNode => GetTree().Root.GetNode(ProbeNodeName);
+
+        private string AppPath => Path.Combine(modsRoot, AppId, "src", "ProbeApp.cs");
+
+        private void WriteApp(string expression)
+            => File.WriteAllText(AppPath, ProbeAppSource.Replace("seed + 1", expression));
+
+        private void CheckPatched(int expected, string route, int count = 1)
+        {
+            var result = ModManager.Instance.LastReload;
+            Check(route + " updated exactly " + count + " method(s)", result.PatchedMod == AppId && result.PatchedMethods == count
+                && result.Plan.Unload.Count == 0 && result.Plan.Keep.Contains(AppId) && reloads.Count == 0);
+            Check(route + " preserves scene, node and field while changing the next call",
+                GetTree().CurrentScene.GetInstanceId() == originalScene && ProbeNode.GetInstanceId() == originalNode
+                && ProbeNode.GetMeta("computed").AsInt32() == expected);
         }
 
         private static async void StartManualReload() => await ModHotReloadService.ReloadNowAsync();
@@ -309,6 +423,11 @@ namespace HotReloadProbeApp
 {
     public partial class ProbeNode : Node
     {
+        private int seed;
+        public override void _Ready() { seed = 40; }
+        private int Compute() => seed + 1;
+        private static int Adjust(int input) { return input; }
+        public override void _Process(double delta) { SetMeta(""computed"", Adjust(Compute())); }
     }
 
     public class ProbeAppInitializer : Cthangover.Core.Mods.IModInitializer
